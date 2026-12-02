@@ -140,3 +140,161 @@ def test_input_gradients_identical(name, request):
         _outputs(model, x, kwargs)[0].sum().backward()
         grads.append(x.grad)
     assert torch.allclose(grads[0], grads[1], atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Lightning modules: same weights and seeds -> identical losses, logs and gradients
+# ---------------------------------------------------------------------------
+
+
+def _load_legacy_lightning(filename, package):
+    path = LEGACY_DIR / filename
+    if not path.exists():
+        pytest.skip(f"legacy snapshot {path} not found")
+    # Load inside the framework package so the legacy relative imports resolve.
+    spec = importlib.util.spec_from_file_location(f"{package}._legacy_lightning", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _record_logs(model):
+    logs = {}
+
+    def log(name, value, **kwargs):
+        logs[name] = (float(value), kwargs.get("prog_bar", False), kwargs.get("on_step"), kwargs.get("on_epoch"))
+
+    model.log = log
+    return logs
+
+
+def _run(model, fn):
+    """Reseed, run fn(model), backprop if it returns a scalar loss; return (output, logs, grads)."""
+    logs = _record_logs(model)
+    model.zero_grad(set_to_none=True)
+    _seed()
+    out = fn(model)
+    grads = None
+    if isinstance(out, torch.Tensor) and out.requires_grad and out.dim() == 0:
+        out.backward()
+        grads = [None if p.grad is None else p.grad.clone() for p in model.parameters()]
+    return out, logs, grads
+
+
+def _assert_same_run(a, b):
+    out_a, logs_a, grads_a = a
+    out_b, logs_b, grads_b = b
+    if isinstance(out_a, torch.Tensor):
+        assert torch.equal(out_a, out_b)
+    elif isinstance(out_a, dict):
+        assert out_a.keys() == out_b.keys()
+        for k in out_a:
+            assert torch.equal(out_a[k], out_b[k])
+    else:
+        assert out_a == out_b
+    assert logs_a == logs_b
+    assert (grads_a is None) == (grads_b is None)
+    if grads_a is not None:
+        assert len(grads_a) == len(grads_b)
+        for ga, gb in zip(grads_a, grads_b):
+            assert (ga is None and gb is None) or torch.equal(ga, gb)
+
+
+def _assert_same_optimizer(old, new):
+    groups_old, groups_new = old.configure_optimizers().param_groups, new.configure_optimizers().param_groups
+    assert len(groups_old) == len(groups_new)
+    for ga, gb in zip(groups_old, groups_new):
+        assert {k: v for k, v in ga.items() if k != "params"} == {k: v for k, v in gb.items() if k != "params"}
+        assert [p.shape for p in ga["params"]] == [p.shape for p in gb["params"]]
+
+
+def _ssda_pair(encoder):
+    legacy = _load_legacy_lightning("legacy_ssda_lightning.py", "frameworks.SSDA4Drug")
+    from frameworks.SSDA4Drug.lightning_module import SSDA4DrugLightningModule
+
+    def build(cls):
+        _seed()
+        if encoder == "DAE":
+            extractor = ssda_new.DAE(input_dim=16, AE_input_dim=50, AE_h_dims=[32, 24], drop=0.1)
+        else:
+            extractor = ssda_new.MLP(input_dim=50, latent_dim=16, h_dims=[32, 24], drop_out=0.3)
+        return cls(
+            feature_extractor=extractor,
+            predictor=ssda_new.Predictor(16, 8, drop_out=0.3),
+            predictor_adentropy=ssda_new.Predictor_adentropy(num_class=2, inc=8, temp=0.05),
+            uses_dae=encoder == "DAE",
+            lr_f=1e-3,
+            lr_c=2e-3,
+            weight_decay=1e-4,
+            lambda_sup_t=0.7,
+            lambda_ent=0.3,
+            lambda_fgm=0.4,
+            grl_eta=0.2,
+            fgm_eps=0.05,
+            class_weights=torch.tensor([0.8, 1.3]),
+            lambda_rec_source=0.6,
+            lambda_rec_target=0.9,
+        )
+
+    return build(legacy.SSDA4DrugLightningModule), build(SSDA4DrugLightningModule)
+
+
+def _ssda_batch(with_labeled_target):
+    g = torch.Generator().manual_seed(7)
+    batch = {
+        "source": (torch.randn(BATCH, 50, generator=g), torch.rand(BATCH, generator=g)),
+        "unlabeled_target": (torch.randn(BATCH, 50, generator=g), torch.zeros(BATCH)),
+    }
+    if with_labeled_target:
+        batch["labeled_target"] = (torch.randn(4, 50, generator=g), torch.tensor([0.0, 1.0, 1.0, 0.0]))
+    return batch
+
+
+@pytest.mark.parametrize("with_labeled_target", [True, False])
+@pytest.mark.parametrize("encoder", ["DAE", "MLP"])
+def test_ssda_lightning_identical(encoder, with_labeled_target):
+    old, new = _ssda_pair(encoder)
+    batch = _ssda_batch(with_labeled_target)
+    eval_batch = batch["source"]
+    steps = [
+        lambda m: m.training_step(batch, 0),
+        lambda m: m(eval_batch[0]),
+        lambda m: m.validation_step(eval_batch, 0),
+        lambda m: m.test_step(eval_batch, 0),
+    ]
+    for step in steps:
+        _assert_same_run(_run(old, step), _run(new, step))
+    _assert_same_optimizer(old, new)
+
+
+def test_scad_lightning_identical():
+    legacy = _load_legacy_lightning("legacy_scad_lightning.py", "frameworks.SCAD")
+    from frameworks.SCAD.lightning_module import SCADLightningModule
+
+    def build(cls):
+        _seed()
+        return cls(input_dim=50, h_dim=32, predictor_z_dim=16, dropout=0.3, lr=0.01, lam1=0.7)
+
+    old, new = build(legacy.SCADLightningModule), build(SCADLightningModule)
+    g = torch.Generator().manual_seed(11)
+    labels = torch.tensor([0.0, 1.0, 1.0, 0.0, 1.0, 0.0])
+    source = (torch.randn(BATCH, 50, generator=g), labels)
+    target = (torch.randn(BATCH + 2, 50, generator=g), torch.zeros(BATCH + 2))
+
+    @torch.no_grad()  # Lightning runs test steps without autograd
+    def test_epoch(m):
+        m.on_test_start()
+        for idx in range(3):
+            m.test_step((torch.randn(BATCH, 50, generator=torch.Generator().manual_seed(idx)), labels), 0, idx)
+        m.on_test_epoch_end()
+        return None
+
+    steps = [
+        lambda m: m.training_step((source, target), 0),
+        lambda m: m(source[0]),
+        lambda m: m.validation_step(source, 0),
+        test_epoch,
+    ]
+    for step in steps:
+        _assert_same_run(_run(old, step), _run(new, step))
+    _assert_same_optimizer(old, new)
