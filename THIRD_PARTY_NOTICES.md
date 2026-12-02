@@ -2,7 +2,7 @@
 
 This repository is released under the MIT License (see `LICENSE`). The files listed
 below contain code adapted from other projects. That code stays under its original
-license, whose full text is in `third_party/`.
+license; where the upstream project ships a license text, it is in `third_party/`.
 
 ## scDEAL
 
@@ -40,6 +40,16 @@ scDEAL itself includes code from the following projects.
 - Files: `code/frameworks/scDeal/modules.py` (the autoencoder classes follow PyTorch-VAE's structure)
 
 None of these projects ships a `NOTICE` file, so there is no additional notice text to reproduce.
+
+## scATD
+
+- Source: https://github.com/doriszmr/scATD, commit `a5f2a7f1df6d85c3f15becf98377c3db3c7b5826`;
+  code and pretrained weights on figshare, doi:10.6084/m9.figshare.27908847
+- Authors: the scATD authors (Murong Zhou, Zeyu Luo et al.)
+- License: MIT declared by the authors on figshare and in `setup.py`; the repository has no
+  LICENSE file, so confirmation from the authors is pending.
+- Files: `code/frameworks/scATD/modules.py` (`Swish`, `ContinuousResidualVAE`,
+  `VAEclassification`, `compute_gamma`, `mmd_loss`)
 
 ## Independent implementations (no third-party code)
 

@@ -91,4 +91,4 @@ See [`code/adding_a_new_model.ipynb`](code/adding_a_new_model.ipynb) for a walkt
 
 ## License
 
-This repository is released under the MIT License (see `LICENSE`). Some files under `code/frameworks/scDeal/` are adapted from scDEAL and the projects it builds on, and stay under their original licenses; see `THIRD_PARTY_NOTICES.md` and `third_party/`.
+This repository is released under the MIT License (see `LICENSE`). Some files under `code/frameworks/scDeal/` and `code/frameworks/scATD/` are adapted from scDEAL (and the projects it builds on) and from scATD, and stay under their original licenses; see `THIRD_PARTY_NOTICES.md` and `third_party/`.
