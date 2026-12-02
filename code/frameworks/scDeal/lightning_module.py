@@ -1,4 +1,4 @@
-# The DaNN training steps follow scDEAL's trainers.py (train_DaNN_model2), Apache License 2.0; ported to PyTorch Lightning.
+# The DaNN training steps follow scDEAL's trainers.py (train_DaNN_model2), Apache License 2.0 (see third_party/scDEAL/LICENSE); ported to PyTorch Lightning.
 import os
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")

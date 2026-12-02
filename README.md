@@ -88,3 +88,7 @@ See [`code/adding_a_new_model.ipynb`](code/adding_a_new_model.ipynb) for a walkt
 - If the original URL of the pretrained scATD model doesn't work, we provide a copy of the model weights in the repository on [Zenodo](https://zenodo.org/records/23480013).
 
     
+
+## License
+
+This repository is released under the MIT License (see `LICENSE`). Some files under `code/frameworks/scDeal/` are adapted from scDEAL and the projects it builds on, and stay under their original licenses; see `THIRD_PARTY_NOTICES.md` and `third_party/`.

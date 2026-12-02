@@ -1,7 +1,7 @@
 # Adapted from scDEAL (https://github.com/OSU-BMBL/scDEAL, commit c0efdbca505e),
 # licensed under the Apache License, Version 2.0 (see third_party/scDEAL/LICENSE).
 # Modified for this benchmark: reformatted and unused code removed.
-# The MMD functions originate in MMD-GAN (https://github.com/OctoberChang/MMD-GAN), Copyright (c) 2023 Wei-Cheng Chang, BSD 3-Clause License.
+# The MMD functions originate in MMD-GAN (https://github.com/OctoberChang/MMD-GAN), Copyright (c) 2023 Wei-Cheng Chang, BSD 3-Clause License (see third_party/MMD-GAN/LICENSE).
 
 import torch
 

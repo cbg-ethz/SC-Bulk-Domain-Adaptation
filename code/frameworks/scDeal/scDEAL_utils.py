@@ -1,7 +1,7 @@
 # Adapted from scDEAL (https://github.com/OSU-BMBL/scDEAL, commit c0efdbca505e),
 # licensed under the Apache License, Version 2.0 (see third_party/scDEAL/LICENSE).
 # Modified for this benchmark: reformatted and unused code removed.
-# calculateKNNgraphDistanceMatrix and generateLouvainCluster originate in scGNN (https://github.com/juexinwang/scGNN), Copyright (c) 2020 Juexin Wang, MIT License.
+# calculateKNNgraphDistanceMatrix and generateLouvainCluster originate in scGNN (https://github.com/juexinwang/scGNN), Copyright (c) 2020 Juexin Wang, MIT License (see third_party/scGNN/LICENSE).
 
 import networkx as nx
 import numpy as np
