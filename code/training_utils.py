@@ -1223,10 +1223,8 @@ def run_ssda4drug_benchmark(args, x_train_source, y_train_source, x_val_source, 
     else:
         feature_extractor = ssda_modules.DAE(
             input_dim=latent_dim,
-            fc_dim=max(latent_dim * 2, 256),
             AE_input_dim=input_size,
             AE_h_dims=encoder_h_dims,
-            pretrained_weights=None,
             drop=args['dropout'],
         )
         uses_dae = True
