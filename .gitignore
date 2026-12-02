@@ -1,0 +1,19 @@
+# Python and OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+
+# Training and logging output
+lightning_logs/
+wandb/
+checkpoints/
+logs/
+
+# Downloaded scATD weights (see README)
+code/frameworks/scATD/pretrained_models/
+
+# Datasets: only the demo subset is versioned; download the rest from Zenodo
+datasets/*
+!datasets/processed/
+datasets/processed/*
+!datasets/processed/*_demo_subset*

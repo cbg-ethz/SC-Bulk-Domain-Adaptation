@@ -70,7 +70,7 @@ The `code/` folder gathers data processing helpers, experiment orchestration scr
   - `SCAD/`: Domain-adversarial Lightning module that couples a shared encoder, response predictor, and gradient-reversal discriminator with a tunable weight lambda.
   - `scATD/`: Wraps a pre-trained Dist-VAE encoder and classifier head. `setup` loads checkpoints, aligning gene vocabularies by padding/truncation; fine-tuning alternates between frozen-classifier warm-up and optional encoder unfreezing, optimizing cross-entropy plus an RBF MMD penalty via manual optimization.
   - `scDeal/`: Implements the three-stage scDEAL workflow. Autoencoder/predictor pretraining is followed by a DaNN domain adaptation step with BCE, MMD, and Louvain-cluster similarity regularizers, orchestrated through manual optimization. Utilities in `scDEAL_utils.py` construct target KNN graphs and Louvain assignments.
-  - `SSDA4Drug/`: Lightning module that implements SSDA4Drug with a shared encoder and classifier to which adversarial perturbations can be applied optionally. Training mixes supervised cross-entropy (source + few-shot target) with alternating entropy minimization and maximization on unlabeled target batches via `utils.adentropy`.
+  - `SSDA4Drug/`: Lightning module that implements SSDA4Drug with a shared encoder and classifier to which adversarial perturbations can be applied optionally. Training mixes supervised cross-entropy (source + few-shot target) with alternating entropy minimization and maximization on unlabeled target batches, implemented directly in the Lightning module.
 
 ## Adding a New Benchmark Method
 
@@ -88,3 +88,7 @@ See [`code/adding_a_new_model.ipynb`](code/adding_a_new_model.ipynb) for a walkt
 - If the original URL of the pretrained scATD model doesn't work, we provide a copy of the model weights in the repository on [Zenodo](https://zenodo.org/records/23480013).
 
     
+
+## License
+
+This repository is released under the MIT License (see `LICENSE`). Some files under `code/frameworks/scDeal/` and `code/frameworks/scATD/` are adapted from scDEAL (and the projects it builds on) and from scATD, and stay under their original licenses; see `THIRD_PARTY_NOTICES.md` and `third_party/`.

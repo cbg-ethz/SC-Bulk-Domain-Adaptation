@@ -1,87 +1,52 @@
-import pytorch_lightning as pl
-import torch
-from torch import nn, optim
+"""Lightning wrapper for SSDA4Drug-style semi-supervised domain adaptation.
+
+Each training batch is a dict with up to three entries:
+``source`` (x, y), ``labeled_target`` (x, y) and ``unlabeled_target`` (x, _).
+The objective sums
+  * weighted BCE on labelled source cells and, scaled by ``lambda_sup_t``, on the few
+    labelled target cells (plus optional DAE reconstruction terms),
+  * minimax entropy on unlabelled target cells (Saito et al., ICCV 2019): the cosine
+    head sees detached features through a gradient-reversal layer, so it is pushed to
+    raise entropy, while the encoder path lowers it,
+  * an optional fast-gradient (FGM) term: entropy at features shifted by
+    ``fgm_eps`` along the normalized entropy gradient.
+Validation and test take a single (x, y) loader.
+"""
+
 import itertools
+from typing import Optional
 
-# Add project root to system path for module imports
-import sys
-import os
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
-
-try:
-    # Prefer package-relative import when running via `python -m`.
-    from . import modules as m  # type: ignore
-except ImportError:
-    # Fallback for direct script execution.
-    import modules as m  # type: ignore
-from typing import Dict, Optional, Tuple
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 import pytorch_lightning as pl
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+def _mean_entropy(logits, eps=1e-8):
+    probs = F.softmax(logits, dim=1)
+    return -torch.sum(probs * torch.log(probs + eps), dim=1).mean()
+
+
+def _unit_rows(v, eps=1e-12):
+    return v / (torch.linalg.norm(v, ord=2, dim=1, keepdim=True) + eps)
+
+
+def _binary_targets(labels):
+    """Soft labels in [0, 1] and their hard 0/1 version."""
+    flat = labels.view(-1).float()
+    return flat.clamp(0.0, 1.0), (flat >= 0.5).long()
+
+
+def _score_margin(logits):
+    """Turn (N, 2) logits into the logit of class 1 vs class 0; (N,) or (N, 1) pass through."""
+    if logits.dim() == 1 or logits.size(-1) == 1:
+        return logits.view(-1)
+    if logits.size(-1) < 2:
+        raise ValueError("Expected binary classification logits.")
+    return logits[:, 1] - logits[:, 0]
 
 
 class SSDA4DrugLightningModule(pl.LightningModule):
-    """
-    Semi-Supervised Domain Adaptation for Drug sensitivity (SSDA4Drug)
-    -------------------------------------------------------------------
-    This LightningModule mirrors the original training logic (source CE,
-    few-shot target CE, minimax entropy on unlabeled target) and adds a
-    *working* Fast Gradient Method (FGM) implemented at the **feature level**.
-
-    Key ideas:
-      - Feature extractor F and entropy head C (Predictor_adentropy-style).
-      - Minimax entropy on unlabeled target:
-          * predictor branch: maximize entropy (via GRL / reverse=True),
-            encoder is detached – updates C only.
-          * encoder branch: minimize entropy (reverse=False), updates F.
-      - FGM on unlabeled target features: compute a tiny adversarial delta
-        in the feature space and minimize entropy at z_adv = z + delta,
-        which improves local smoothness of F around target samples.
-
-    Expected train batch structure from a CombinedLoader(dict):
-        {
-          "source": (x_s, y_s),
-          "labeled_target": (x_tl, y_tl),      # optional if n_shot == 0
-          "unlabeled_target": (x_tu, _dummy),  # _dummy can be None/zeros
-        }
-
-    Validation/test step can use a single dataloader that yields (x, y) on the
-    target domain (or multiple – adapt as needed in your DataModule).
-
-    Parameters
-    ----------
-    feature_extractor : nn.Module
-        Encoder F: maps gene-expression features to latent features.
-    predictor_adentropy : nn.Module
-        Classifier C with a signature like `forward(z, reverse=False, eta=...)`
-        (as in the original Predictor_adentropy with GRL inside).
-    num_classes : int
-        Number of classes (default: 2).
-    lr_f : float
-        Learning rate for feature extractor.
-    lr_c : float
-        Learning rate for predictor head.
-    weight_decay : float
-        Weight decay.
-    lambda_sup_t : float
-        Weight for labeled target CE term.
-    lambda_ent : float
-        Single weight for the minimax entropy game on unlabeled target
-        (mirrors the single `lamda` in the original utils.adentropy).
-    lambda_fgm : float
-        Weight for the FGM (adversarial) entropy term on unlabeled target.
-    ent_temp : float
-        Temperature applied inside the predictor (should match C's temp).
-    grl_eta : float
-        Coefficient for gradient reversal when calling predictor with reverse=True.
-    fgm_eps : float
-        L2 step size for the feature-level adversarial perturbation.
-    class_weights : Optional[torch.Tensor]
-        Optional class weighting for CE (on device at runtime).
-    """
-
     def __init__(
         self,
         feature_extractor: nn.Module,
@@ -103,196 +68,128 @@ class SSDA4DrugLightningModule(pl.LightningModule):
         lambda_rec_target: float = 1.0,
     ):
         super().__init__()
-        self.save_hyperparameters(ignore=["feature_extractor", "predictor", "predictor_adentropy", "class_weights"])  # noqa: E501
-
-        self.F = feature_extractor
-        self.P = predictor
-        self.C = predictor_adentropy
+        self.save_hyperparameters(ignore=["feature_extractor", "predictor", "predictor_adentropy", "class_weights"])
+        self.encoder = feature_extractor
+        self.projector = predictor
+        self.cosine_head = predictor_adentropy
+        self.encoder_returns_recon = uses_dae
         self.num_classes = num_classes
-        self.uses_dae = uses_dae
+        self.register_buffer("per_class_weight", torch.tensor([]) if class_weights is None else class_weights)
+        self.mse = nn.MSELoss()
 
-        self.lr_f = lr_f
-        self.lr_c = lr_c
-        self.weight_decay = weight_decay
+    # -- building blocks --------------------------------------------------------------
+    def _embed(self, x):
+        """Return (features, reconstruction or None)."""
+        if self.encoder_returns_recon:
+            return self.encoder(x.clone())
+        return self.encoder(x), None
 
-        self.lambda_sup_t = lambda_sup_t
-        self.lambda_ent = lambda_ent
-        self.lambda_fgm = lambda_fgm
-        self.ent_temp = ent_temp
-        self.grl_eta = grl_eta
-        self.fgm_eps = fgm_eps
-        self.lambda_rec_source = lambda_rec_source
-        self.lambda_rec_target = lambda_rec_target
+    def _logits(self, hidden):
+        return self.cosine_head(hidden, reverse=False)
 
-        self.register_buffer("_class_weights", class_weights if class_weights is not None else torch.tensor([]))
-        self.reconstruction_criterion = nn.MSELoss()
-
-    # ----------------------- helpers -----------------------
-    def _forward_encoder(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if self.uses_dae:
-            features, recon = self.F(x.clone())
-            return features, recon
-        features = self.F(x)
-        return features, None
-
-    # ----------------------- utility losses -----------------------
-    @staticmethod
-    def _entropy_from_logits(logits: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-        """Mean entropy of softmax(logits)."""
-        p = F.softmax(logits, dim=1)
-        ent = -torch.sum(p * torch.log(p + eps), dim=1)
-        return ent.mean()
+    def _bce(self, logits, labels):
+        soft, _ = _binary_targets(labels)
+        soft = soft.to(logits.device)
+        per_sample = F.binary_cross_entropy_with_logits(_score_margin(logits), soft, reduction="none")
+        if self.per_class_weight.numel() >= 2:
+            w = self.per_class_weight.to(logits.device)
+            per_sample = per_sample * ((1.0 - soft) * w[0] + soft * w[1])
+        return per_sample.mean()
 
     @staticmethod
-    def _l2_normalize(v: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
-        norm = torch.linalg.norm(v, ord=2, dim=1, keepdim=True)
-        return v / (norm + eps)
+    def _accuracy(logits, labels):
+        return (logits.argmax(1) == _binary_targets(labels)[1]).float().mean()
 
-    # ----------------------- forward -----------------------
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        features, _ = self._forward_encoder(x)
-        logits = self.C(self.P(features), reverse=False)
-        return logits
+    def _supervised_terms(self, x, y, ce_scale, rec_scale, tag, rec_tag, acc_in_bar):
+        """Classification (and reconstruction) loss on one labelled domain; returns the terms in summation order."""
+        z, recon = self._embed(x)
+        logits = self._logits(self.projector(z))
+        ce = self._bce(logits, y) if ce_scale is None else self._bce(logits, y) * ce_scale
+        self.log(f"train/loss_{tag}", ce, on_step=True, on_epoch=True, prog_bar=False)
+        with torch.no_grad():
+            self.log(f"train/acc_{tag}", self._accuracy(logits, y), on_step=True, on_epoch=True, prog_bar=acc_in_bar)
+        terms = [ce]
+        if recon is not None and rec_scale > 0:
+            rec = self.mse(recon, x) * rec_scale
+            self.log(f"train/loss_rec_{rec_tag}", rec, on_step=True, on_epoch=True, prog_bar=False)
+            terms.append(rec)
+        return terms
 
-    # ----------------------- training step -----------------------
-    def training_step(self, batch: Dict[str, Tuple[torch.Tensor, Optional[torch.Tensor]]], batch_idx: int):
-        # unpack
-        x_s, y_s = batch.get("source", (None, None))
-        x_tl, y_tl = batch.get("labeled_target", (None, None))
-        x_tu, _ = batch.get("unlabeled_target", (None, None))
+    def _unlabelled_terms(self, x):
+        hp = self.hparams
+        # Head-only branch: no graph back into encoder/projector; the reversal makes the
+        # head ascend the entropy.
+        with torch.no_grad():
+            frozen_hidden = self.projector(self._embed(x)[0])
+        ent_head = _mean_entropy(self.cosine_head(frozen_hidden, reverse=True, eta=hp.grl_eta))
+        # Encoder branch: ordinary forward, entropy descended by encoder and projector.
+        hidden = self.projector(self._embed(x)[0])
+        ent_enc = _mean_entropy(self._logits(hidden))
 
-        total_loss = 0.0
+        half = 0.5 * hp.lambda_ent
+        self.log("train/loss_pred_rev_ent", ent_head * half, on_step=True, on_epoch=True, prog_bar=False)
+        self.log("train/loss_enc_ent", ent_enc * half, on_step=True, on_epoch=True, prog_bar=False)
+        terms = [(ent_head + ent_enc) * half]
 
-        # 1) Source supervised CE
-        if x_s is not None and y_s is not None:
-            z_s, recon_s = self._forward_encoder(x_s)
-            h_s = self.P(z_s)
-            logits_s = self.C(h_s, reverse=False)
-            loss_s = self._classification_loss(logits_s, y_s)
-            total_loss = total_loss + loss_s
-            with torch.no_grad():
-                acc_s = (logits_s.argmax(1) == self._harden_labels(y_s)).float().mean()
-            self.log("train/loss_source", loss_s, on_step=True, on_epoch=True, prog_bar=False)
-            self.log("train/acc_source", acc_s, on_step=True, on_epoch=True, prog_bar=True)
-            if recon_s is not None and self.lambda_rec_source > 0:
-                loss_rec_s = self.reconstruction_criterion(recon_s, x_s) * self.lambda_rec_source
-                total_loss = total_loss + loss_rec_s
-                self.log("train/loss_rec_source", loss_rec_s, on_step=True, on_epoch=True, prog_bar=False)
+        if hp.lambda_fgm > 0 and hp.fgm_eps > 0:
+            probe = hidden.detach().requires_grad_(True)
+            (direction,) = torch.autograd.grad(_mean_entropy(self._logits(probe)), probe)
+            if direction is not None:
+                shifted = hidden + (hp.fgm_eps * _unit_rows(direction)).detach()
+                fgm = _mean_entropy(self._logits(shifted)) * hp.lambda_fgm
+                self.log("train/loss_fgm_ent", fgm, on_step=True, on_epoch=True, prog_bar=False)
+                terms.append(fgm)
+        return terms
 
-        # 2) Few-shot target supervised CE (optional)
-        if x_tl is not None and y_tl is not None and self.lambda_sup_t > 0:
-            z_tl, recon_tl = self._forward_encoder(x_tl)
-            h_tl = self.P(z_tl)
-            logits_tl = self.C(h_tl, reverse=False)
-            loss_tl = self._classification_loss(logits_tl, y_tl) * self.lambda_sup_t
-            total_loss = total_loss + loss_tl
-            with torch.no_grad():
-                acc_tl = (logits_tl.argmax(1) == self._harden_labels(y_tl)).float().mean()
-            self.log("train/loss_tgt_sup", loss_tl, on_step=True, on_epoch=True, prog_bar=False)
-            self.log("train/acc_tgt_sup", acc_tl, on_step=True, on_epoch=True, prog_bar=False)
-            if recon_tl is not None and self.lambda_rec_target > 0:
-                loss_rec_tl = self.reconstruction_criterion(recon_tl, x_tl) * self.lambda_rec_target
-                total_loss = total_loss + loss_rec_tl
-                self.log("train/loss_rec_target", loss_rec_tl, on_step=True, on_epoch=True, prog_bar=False)
+    # -- Lightning hooks --------------------------------------------------------------
+    def forward(self, x):
+        return self._logits(self.projector(self._embed(x)[0]))
 
-        # 3) Unlabeled target: minimax entropy + FGM
-        if x_tu is not None:
-            # 3a) Predictor branch (maximize entropy): detach encoder to update C only
-            with torch.no_grad():
-                z_tu_det, _ = self._forward_encoder(x_tu)
-                h_tu_det = self.P(z_tu_det)
-            logits_pred_rev = self.C(h_tu_det, reverse=True, eta=self.grl_eta)
-            ent_pred_rev = self._entropy_from_logits(logits_pred_rev)
+    def training_step(self, batch, batch_idx):
+        hp = self.hparams
+        xs, ys = batch.get("source", (None, None))
+        xl, yl = batch.get("labeled_target", (None, None))
+        xu, _ = batch.get("unlabeled_target", (None, None))
 
-            # 3b) Encoder branch (minimize entropy): normal forward (updates F)
-            z_tu, _ = self._forward_encoder(x_tu)
-            h_tu = self.P(z_tu)
-            logits_enc = self.C(h_tu, reverse=False)
-            ent_enc = self._entropy_from_logits(logits_enc)
+        # Order matters: every encoder call may draw from the torch/numpy RNGs.
+        terms = []
+        if xs is not None and ys is not None:
+            terms += self._supervised_terms(xs, ys, None, hp.lambda_rec_source, "source", "source", True)
+        if xl is not None and yl is not None and hp.lambda_sup_t > 0:
+            terms += self._supervised_terms(xl, yl, hp.lambda_sup_t, hp.lambda_rec_target, "tgt_sup", "target", False)
+        if xu is not None:
+            terms += self._unlabelled_terms(xu)
 
-            # Combine the two entropy terms under a single lambda (matching original API).
-            # Multiply by 0.5 so the overall weight defaults to the original 0.1.
-            ent_loss = (ent_pred_rev + ent_enc) * (0.5 * self.lambda_ent)
-            total_loss = total_loss + ent_loss
-            self.log("train/loss_pred_rev_ent", ent_pred_rev * (0.5 * self.lambda_ent), on_step=True, on_epoch=True, prog_bar=False)
-            self.log("train/loss_enc_ent", ent_enc * (0.5 * self.lambda_ent), on_step=True, on_epoch=True, prog_bar=False)
+        objective = 0.0
+        for term in terms:
+            objective = objective + term
+        self.log("train/loss_total", objective, on_step=True, on_epoch=True, prog_bar=True)
+        return objective
 
-            # 3c) Feature-level FGM on unlabeled target (VAT-lite)
-            if self.lambda_fgm > 0 and self.fgm_eps > 0:
-                # compute gradient of entropy wrt features (stop graph to avoid higher-order grads)
-                h_for_delta = h_tu.detach().requires_grad_(True)
-                logits_for_delta = self.C(h_for_delta, reverse=False)
-                ent_for_delta = self._entropy_from_logits(logits_for_delta)
-                g = torch.autograd.grad(ent_for_delta, h_for_delta, retain_graph=False, create_graph=False)[0]
-                if g is not None:
-                    delta = self.fgm_eps * self._l2_normalize(g)
-                    h_adv = h_tu + delta.detach()  # keep gradient path via encoder+predictor
-                    logits_adv = self.C(h_adv, reverse=False)
-                    loss_fgm = self._entropy_from_logits(logits_adv) * self.lambda_fgm
-                    total_loss = total_loss + loss_fgm
-                    self.log("train/loss_fgm_ent", loss_fgm, on_step=True, on_epoch=True, prog_bar=False)
-
-        self.log("train/loss_total", total_loss, on_step=True, on_epoch=True, prog_bar=True)
-        return total_loss
-
-    # ----------------------- validation step -----------------------
-    def validation_step(self, batch: Tuple[torch.Tensor, torch.Tensor], batch_idx: int):
+    def _evaluate(self, batch, stage):
         x, y = batch
-        z, _ = self._forward_encoder(x)
-        h = self.P(z)
-        logits = self.C(h, reverse=False)
-        loss = self._classification_loss(logits, y)
-        preds = logits.argmax(1)
-        acc = (preds == self._harden_labels(y)).float().mean()
-        self.log("val/loss", loss, on_epoch=True, prog_bar=True)
-        self.log("val/acc", acc, on_epoch=True, prog_bar=True)
-        return {"val_loss": loss, "val_acc": acc}
+        logits = self(x)
+        loss, acc = self._bce(logits, y), self._accuracy(logits, y)
+        bar = stage == "val"
+        self.log(f"{stage}/loss", loss, on_epoch=True, prog_bar=bar)
+        self.log(f"{stage}/acc", acc, on_epoch=True, prog_bar=bar)
+        return {f"{stage}_loss": loss, f"{stage}_acc": acc}
 
-    # ----------------------- test step (optional) -----------------------
-    def test_step(self, batch: Tuple[torch.Tensor, torch.Tensor], batch_idx: int):
-        x, y = batch
-        z, _ = self._forward_encoder(x)
-        h = self.P(z)
-        logits = self.C(h, reverse=False)
-        loss = self._classification_loss(logits, y)
-        preds = logits.argmax(1)
-        acc = (preds == self._harden_labels(y)).float().mean()
-        self.log("test/loss", loss, on_epoch=True)
-        self.log("test/acc", acc, on_epoch=True)
-        return {"test_loss": loss, "test_acc": acc}
+    def validation_step(self, batch, batch_idx):
+        return self._evaluate(batch, "val")
 
-    # ----------------------- optimizer config -----------------------
+    def test_step(self, batch, batch_idx):
+        return self._evaluate(batch, "test")
+
     def configure_optimizers(self):
-        # separate lrs for encoder and predictor, as in many DA setups
-        params = [
-            {"params": itertools.chain(self.F.parameters(), self.P.parameters()), "lr": self.lr_f, "weight_decay": self.weight_decay},
-            {"params": self.C.parameters(), "lr": self.lr_c, "weight_decay": self.weight_decay},
-        ]
-        opt = torch.optim.Adam(params)
-        return opt
-
-    @staticmethod
-    def _soft_labels(labels: torch.Tensor) -> torch.Tensor:
-        return labels.view(-1).float().clamp(0.0, 1.0)
-
-    @staticmethod
-    def _harden_labels(labels: torch.Tensor) -> torch.Tensor:
-        return (labels.view(-1).float() >= 0.5).long()
-
-    @staticmethod
-    def _positive_logit(logits: torch.Tensor) -> torch.Tensor:
-        if logits.dim() == 1 or logits.size(-1) == 1:
-            return logits.view(-1)
-        if logits.size(-1) >= 2:
-            return logits[:, 1] - logits[:, 0]
-        raise ValueError("Expected binary classification logits.")
-
-    def _classification_loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        targets = self._soft_labels(labels).to(logits.device)
-        pos_logit = self._positive_logit(logits)
-        loss = F.binary_cross_entropy_with_logits(pos_logit, targets, reduction="none")
-        if self._class_weights.numel() >= 2:
-            weights = self._class_weights.to(logits.device)
-            sample_weight = (1.0 - targets) * weights[0] + targets * weights[1]
-            loss = loss * sample_weight
-        return loss.mean()
+        hp = self.hparams
+        return torch.optim.Adam(
+            [
+                {
+                    "params": itertools.chain(self.encoder.parameters(), self.projector.parameters()),
+                    "lr": hp.lr_f,
+                    "weight_decay": hp.weight_decay,
+                },
+                {"params": self.cosine_head.parameters(), "lr": hp.lr_c, "weight_decay": hp.weight_decay},
+            ]
+        )
