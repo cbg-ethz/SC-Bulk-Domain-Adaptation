@@ -41,19 +41,32 @@ class SCADLightningModule(pl.LightningModule):
     def forward(self, x):
         return self.encoder(x)
 
+    @staticmethod
+    def _sanitize_probs(probs):
+        # BCE expects probabilities in (0,1); clamp after cleaning NaNs/Infs.
+        return torch.nan_to_num(probs, nan=0.5, posinf=1.0, neginf=0.0).clamp(1e-9, 1 - 1e-9)
+
+    def _domain_adversarial_loss(self, feat_src, feat_tgt):
+        """BCE of the discriminator on source (label 1) and target (label 0) features."""
+        domain_labels = torch.cat(
+            [
+                torch.ones(feat_src.size(0), 1, device=self.device),
+                torch.zeros(feat_tgt.size(0), 1, device=self.device),
+            ],
+            0,
+        )
+        domain_probs = self._sanitize_probs(self.discriminator(torch.cat([feat_src, feat_tgt], 0)))
+        return self.loss_c(domain_probs, domain_labels)
+
     def _common_step(self, batch, batch_idx, phase):
-        source_data, target_data = batch
-        xs, ys = source_data
-        xt, _ = target_data
+        (x_src, y_src), (x_tgt, _) = batch
+        y_src = y_src.view(-1, 1)
 
-        ys = ys.view(-1, 1)
-
-        F_xs = self.encoder(xs)
-        F_xt = self.encoder(xt)
+        feat_src = self.encoder(x_src)
+        feat_tgt = self.encoder(x_tgt)
 
         # Guard against non-finite activations propagating through the network.
-        dirty_encoder = (not torch.isfinite(F_xs).all()) or (not torch.isfinite(F_xt).all())
-        if dirty_encoder:
+        if not (torch.isfinite(feat_src).all() and torch.isfinite(feat_tgt).all()):
             self.log(
                 f"{phase}_encoder_non_finite",
                 1.0,
@@ -66,30 +79,17 @@ class SCADLightningModule(pl.LightningModule):
                 f"[SCAD] Non-finite encoder activations detected during {phase}; "
                 "values will be sanitized to keep training running. Please inspect upstream preprocessing."
             )
-            F_xs = torch.nan_to_num(F_xs, nan=0.0, posinf=0.0, neginf=0.0)
-            F_xt = torch.nan_to_num(F_xt, nan=0.0, posinf=0.0, neginf=0.0)
+            feat_src = torch.nan_to_num(feat_src, nan=0.0, posinf=0.0, neginf=0.0)
+            feat_tgt = torch.nan_to_num(feat_tgt, nan=0.0, posinf=0.0, neginf=0.0)
 
-        yhat_xs_raw = self.predictor(F_xs)
-        # BCE expects probabilities in (0,1); clamp after cleaning NaNs/Infs.
-        yhat_xs = torch.nan_to_num(yhat_xs_raw, nan=0.5, posinf=1.0, neginf=0.0).clamp(1e-9, 1 - 1e-9)
-        loss1 = self.loss_c(yhat_xs, ys.float())
-
-        # Domain adversarial training
-        labels_source = torch.ones(F_xs.size(0), 1, device=self.device)
-        labels_target = torch.zeros(F_xt.size(0), 1, device=self.device)
-        domain_labels = torch.cat([labels_source, labels_target], 0)
-        features_combined = torch.cat([F_xs, F_xt], 0)
-
-        yhat_DG_raw = self.discriminator(features_combined)
-        yhat_DG = torch.nan_to_num(yhat_DG_raw, nan=0.5, posinf=1.0, neginf=0.0).clamp(1e-9, 1 - 1e-9)
-        DG_loss = self.loss_c(yhat_DG, domain_labels)
-
-        loss2 = self.hparams.lam1 * DG_loss
-        loss = loss1 + loss2
+        response_probs = self._sanitize_probs(self.predictor(feat_src))
+        classification_loss = self.loss_c(response_probs, y_src.float())
+        weighted_domain_loss = self.hparams.lam1 * self._domain_adversarial_loss(feat_src, feat_tgt)
+        loss = classification_loss + weighted_domain_loss
 
         # Metrics
-        ys_cpu = ys.cpu()
-        y_pre_cpu = yhat_xs.cpu()
+        ys_cpu = y_src.cpu()
+        y_pre_cpu = response_probs.cpu()
 
         if torch.isnan(y_pre_cpu).any():
             auc = 0.5
@@ -100,8 +100,8 @@ class SCADLightningModule(pl.LightningModule):
             aupr = average_precision_score(ys_binary, y_pre_cpu.detach().numpy())
 
         self.log(f"{phase}_loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True)
-        self.log(f"{phase}_loss_c", loss1, on_step=False, on_epoch=True, logger=True)
-        self.log(f"{phase}_loss_dann", loss2, on_step=False, on_epoch=True, logger=True)
+        self.log(f"{phase}_loss_c", classification_loss, on_step=False, on_epoch=True, logger=True)
+        self.log(f"{phase}_loss_dann", weighted_domain_loss, on_step=False, on_epoch=True, logger=True)
         self.log(f"{phase}_auc", auc, on_step=False, on_epoch=True, prog_bar=True, logger=True)
         self.log(f"{phase}_aupr", aupr, on_step=False, on_epoch=True, logger=True)
         
